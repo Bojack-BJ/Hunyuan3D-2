@@ -140,7 +140,46 @@ logger = build_logger("controller", f"{SAVE_DIR}/controller.log")
 
 
 def load_image_from_base64(image):
-    return Image.open(BytesIO(base64.b64decode(image)))
+    return Image.open(BytesIO(base64.b64decode(image))).convert("RGBA")
+
+
+HUNYUAN_VIEW_ORDER = ('front', 'left', 'right', 'back')
+
+
+def load_image_payload_from_base64(image):
+    if isinstance(image, str):
+        return load_image_from_base64(image)
+    if isinstance(image, dict):
+        loaded = {}
+        for view_name, image_base64 in image.items():
+            if image_base64 is None:
+                continue
+            if view_name not in HUNYUAN_VIEW_ORDER:
+                raise ValueError(f"Unsupported multiview key: {view_name}")
+            loaded[view_name] = load_image_from_base64(image_base64)
+        if not loaded:
+            raise ValueError("Multiview image payload is empty")
+        return loaded
+    if isinstance(image, list):
+        if len(image) > len(HUNYUAN_VIEW_ORDER):
+            raise ValueError(f"Too many multiview images: {len(image)}")
+        return {
+            view_name: load_image_from_base64(image_base64)
+            for view_name, image_base64 in zip(HUNYUAN_VIEW_ORDER, image)
+        }
+    raise ValueError("Image payload must be a base64 string, dict, or list")
+
+
+def remove_background_payload(rembg, image):
+    if isinstance(image, dict):
+        return {view_name: rembg(view_image) for view_name, view_image in image.items()}
+    return rembg(image)
+
+
+def primary_image_from_payload(image):
+    if isinstance(image, dict):
+        return image.get('front') or next(iter(image.values()))
+    return image
 
 
 class ModelWorker:
@@ -148,6 +187,7 @@ class ModelWorker:
                  model_path='tencent/Hunyuan3D-2mini',
                  tex_model_path='tencent/Hunyuan3D-2',
                  subfolder='hunyuan3d-dit-v2-mini-turbo',
+                 variant=None,
                  device='cuda',
                  enable_tex=False):
         self.model_path = model_path
@@ -156,12 +196,14 @@ class ModelWorker:
         logger.info(f"Loading the model {model_path} on worker {worker_id} ...")
 
         self.rembg = BackgroundRemover()
-        self.pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-            model_path,
-            subfolder=subfolder,
-            use_safetensors=True,
-            device=device,
-        )
+        pretrained_kwargs = {
+            'subfolder': subfolder,
+            'use_safetensors': True,
+            'device': device,
+        }
+        if variant:
+            pretrained_kwargs['variant'] = variant
+        self.pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(model_path, **pretrained_kwargs)
         self.pipeline.enable_flashvdm(mc_algo='mc')
         # self.pipeline_t2i = HunyuanDiTPipeline(
         #     'Tencent-Hunyuan/HunyuanDiT-v1.1-Diffusers-Distilled',
@@ -186,8 +228,7 @@ class ModelWorker:
     @torch.inference_mode()
     def generate(self, uid, params):
         if 'image' in params:
-            image = params["image"]
-            image = load_image_from_base64(image)
+            image = load_image_payload_from_base64(params["image"])
         else:
             if 'text' in params:
                 text = params["text"]
@@ -195,7 +236,7 @@ class ModelWorker:
             else:
                 raise ValueError("No input image or text provided")
 
-        image = self.rembg(image)
+        image = remove_background_payload(self.rembg, image)
         params['image'] = image
 
         if 'mesh' in params:
@@ -216,7 +257,7 @@ class ModelWorker:
             mesh = FloaterRemover()(mesh)
             mesh = DegenerateFaceRemover()(mesh)
             mesh = FaceReducer()(mesh, max_facenum=params.get('face_count', 40000))
-            mesh = self.pipeline_tex(mesh, image)
+            mesh = self.pipeline_tex(mesh, primary_image_from_payload(image))
 
         type = params.get('type', 'glb')
         with tempfile.NamedTemporaryFile(suffix=f'.{type}', delete=False) as temp_file:
@@ -234,11 +275,19 @@ from fastapi.middleware.cors import CORSMiddleware
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # 你可以指定允许的来源
+    allow_origins=["*"],  # Restrict this in production.
     allow_credentials=True,
-    allow_methods=["*"],  # 允许所有方法
-    allow_headers=["*"],  # 允许所有头部
+    allow_methods=["*"],  # Allow all methods for the demo server.
+    allow_headers=["*"],  # Allow all headers for the demo server.
 )
+
+
+@app.get("/health")
+async def health():
+    response = {'status': 'ok', 'worker_id': worker_id}
+    if 'worker' in globals():
+        response.update(worker.get_status())
+    return JSONResponse(response, status_code=200)
 
 
 @app.post("/generate")
@@ -287,6 +336,14 @@ async def generate(request: Request):
 @app.get("/status/{uid}")
 async def status(uid: str):
     save_file_path = os.path.join(SAVE_DIR, f'{uid}.glb')
+    if not os.path.exists(save_file_path):
+        matched_paths = [
+            os.path.join(SAVE_DIR, filename)
+            for filename in os.listdir(SAVE_DIR)
+            if filename.startswith(f'{uid}.')
+        ]
+        if matched_paths:
+            save_file_path = matched_paths[0]
     print(save_file_path, os.path.exists(save_file_path))
     if not os.path.exists(save_file_path):
         response = {'status': 'processing'}
@@ -303,6 +360,8 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8081)
     parser.add_argument("--model_path", type=str, default='tencent/Hunyuan3D-2mini')
     parser.add_argument("--tex_model_path", type=str, default='tencent/Hunyuan3D-2')
+    parser.add_argument("--subfolder", type=str, default='hunyuan3d-dit-v2-mini-turbo')
+    parser.add_argument("--variant", type=str, default=None)
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--limit-model-concurrency", type=int, default=5)
     parser.add_argument('--enable_tex', action='store_true')
@@ -312,5 +371,5 @@ if __name__ == "__main__":
     model_semaphore = asyncio.Semaphore(args.limit_model_concurrency)
 
     worker = ModelWorker(model_path=args.model_path, device=args.device, enable_tex=args.enable_tex,
-                         tex_model_path=args.tex_model_path)
+                         tex_model_path=args.tex_model_path, subfolder=args.subfolder, variant=args.variant)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
